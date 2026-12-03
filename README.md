@@ -15,8 +15,8 @@
 Python_test/
 ├─ common/
 │  ├─ config.py                 # 服务地址、账号凭据与请求超时配置（支持环境变量覆盖）
-│  ├─ api_client.py             # 通用 HTTP 客户端封装（登录鉴权、GET/POST/PUT/DELETE）
-│  └─ assertions.py             # 公共接口断言封装（200/拒绝/401/403 及防 Java 信息泄露，__tracebackhide__ 精准定位）
+│  ├─ api_client.py             # 通用 HTTP 客户端封装（独立 Session 复用连接、统一 _request 注入鉴权）
+│  └─ assertions.py             # 公共接口断言封装（200/拒绝/401/403/列表 ID 集合/详情多字段/防信息泄露，__tracebackhide__ 精准定位）
 ├─ testcases/
 │  ├─ conftest.py               # session 级登录夹具（admin / ry）与 DeptCleaner 零污染清理器
 │  └─ test_dept.py              # 部门管理模块 49 条接口自动化测试用例

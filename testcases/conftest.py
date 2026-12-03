@@ -8,6 +8,7 @@ pytest 会自动发现同目录及子目录下的 conftest.py，无需手工 imp
 import pytest
 
 from common.api_client import ApiClient
+from common.assertions import assert_ok
 from common.config import PASSWORD, RY_PASSWORD, RY_USERNAME, USERNAME
 
 # 数据库基线有效部门 ID 不可变集合（100-109 共 10 条），清理逻辑严禁误删基线
@@ -58,14 +59,22 @@ class DeptCleaner:
             }
         )
 
-    def untrack(self, dept_id):
-        """将已由用例自身完成删除的部门 ID 移出清理队列，避免清理阶段重复删除。
+    def untrack(self, dept_id=None, dept_name=None):
+        """将已由用例自身完成删除的部门移出清理队列，避免清理阶段重复删除。
+
+        支持按已知 dept_id 或按 dept_name 移除（解决先 track 名称、后获取 ID 再删的场景）。
 
         Args:
-            dept_id: 用例内部已自行删除成功的部门主键 ID。
+            dept_id: 可选用例内部已自行删除成功的部门主键 ID，默认 None。
+            dept_name: 可选用例内部已自行删除成功的部门精确名称，默认 None。
         """
         self._targets = [
-            item for item in self._targets if item.get("dept_id") != dept_id
+            item
+            for item in self._targets
+            if not (
+                (dept_id is not None and item.get("dept_id") == dept_id)
+                or (dept_name is not None and item.get("dept_name") == dept_name)
+            )
         ]
 
     def find_ids(self, dept_name, parent_id=None):
@@ -146,13 +155,7 @@ class DeptCleaner:
         self.track(dept_name, parent_id=parent_id)
 
         resp = self._admin.post(DEPT_BASE_PATH, json=payload)
-        assert resp.status_code == 200, (
-            f"前置造数 HTTP 异常：{resp.status_code}"
-        )
-        body = resp.json()
-        assert body.get("code") == 200, (
-            f"前置创建测试部门 '{dept_name}' 失败：{body.get('msg')}"
-        )
+        assert_ok(resp, f"前置造数-{dept_name}")
 
         # 若依新增接口不直接返回 deptId，需调用列表接口按名称反查主键
         dept_id = self.find_id(dept_name, parent_id=parent_id)

@@ -4,8 +4,10 @@
 的全部 49 条用例编写（覆盖 TC-DEPT-001 至 TC-DEPT-073 中全部自动化条目）。
 
 设计原则：
-- 公共断言分层：HTTP 200、业务码、401/403 及防 Java 泄露统一收口至
-  ``common.assertions``，各用例专注业务字段与落库一致性校验。
+- 公共断言分层：HTTP 200、业务码、401/403、列表 ID 集合、详情多字段比对、
+  防笼统提示与防 Java 泄露统一收口至 ``common.assertions``，用例聚焦业务意图。
+- 请求体构造复用：通过 ``_build_dept_payload`` 与 ``_build_put_payload_from_detail``
+  消除重复拼装 JSON 字典，保证必填字段口径一致。
 - 零污染防线：所有写库/改状态/改排序用例均通过 dept_cleaner 或 try...finally，
   保证无论 PASS 还是 FAIL，测试结束后数据库 sys_dept 均无损还原至 10 条基线。
 - 真实缺陷留红：预期结果严格按业务规范编写，绝不迎合后端 500 瑕疵写假绿断言。
@@ -18,7 +20,9 @@ import requests
 
 from common.assertions import (
     assert_auth_failed,
+    assert_fields_equal,
     assert_forbidden,
+    assert_list_ids,
     assert_ok,
     assert_rejected,
     parse_json_ok,
@@ -55,6 +59,51 @@ def _unique_suffix():
     return uuid4().hex[:6]
 
 
+def _build_dept_payload(
+    dept_name,
+    parent_id=101,
+    order_num=1,
+    status="0",
+    dept_id=None,
+    omit_fields=(),
+    overrides=None,
+    **extra,
+):
+    """工具类：构造部门新增或修改的标准 JSON 请求体，消除各用例重复手写字典。
+
+    Args:
+        dept_name: 部门名称字符串（必填且 <=30 字符）。
+        parent_id: 上级部门主键 ID，默认 101（深圳总公司）。
+        order_num: 显示顺序整数，默认 1。
+        status: 部门状态字符串（'0' 正常，'1' 停用），默认 '0'。
+        dept_id: 可选部门主键 ID；修改场景传入，新增场景保持 None 不写入。
+        omit_fields: 可选需要刻意删除的字段名元组（用于测试缺必填参数场景）。
+        overrides: 可选覆盖字典（按键名直接覆盖 JSON 字段，避免与形参 status 等撞名）。
+        **extra: 可选扩展字段键值对（如 leader、phone、email 等）。
+
+    Returns:
+        dict: 可直接作为 json 参数提交给 POST/PUT /system/dept 的请求体字典。
+    """
+    payload = {
+        "parentId": parent_id,  # 上级部门 ID
+        "deptName": dept_name,  # 部门名称
+        "orderNum": order_num,  # 显示顺序（必填，后端 @NotNull）
+        "status": status,  # 部门状态：'0' 正常，'1' 停用
+    }
+    if dept_id is not None:
+        # 修改场景附加部门主键 ID
+        payload["deptId"] = dept_id
+    # 合并附加可选字段（如 leader / phone / email）
+    payload.update(extra)
+    # 合并动态覆盖字段字典（支持覆盖 status 等任意 JSON 键而不会与形参冲突）
+    if overrides:
+        payload.update(overrides)
+    # 缺参异常场景按需剔除指定字段（如测缺失 orderNum）
+    for field_name in omit_fields:
+        payload.pop(field_name, None)
+    return payload
+
+
 def _get_dept_detail(admin_client, dept_id, case_id):
     """工具类：以管理员身份反查指定部门详情并确认返回结构合法。
 
@@ -88,18 +137,17 @@ def _build_put_payload_from_detail(detail, **overrides):
     Returns:
         dict: 可直接作为 json 参数提交给 PUT /system/dept 的完整请求体。
     """
-    payload = {
-        "deptId": detail["deptId"],  # 部门主键 ID（修改必填）
-        "parentId": detail["parentId"],  # 上级部门 ID（修改必填）
-        "deptName": detail["deptName"],  # 部门名称（必填且 <=30 字符）
-        "orderNum": detail["orderNum"],  # 显示顺序（必填，后端 @NotNull）
-        "leader": detail.get("leader"),  # 负责人姓名（可选，<=20 字符）
-        "phone": detail.get("phone"),  # 联系电话（可选，<=11 字符）
-        "email": detail.get("email"),  # 电子邮箱（可选，<=50 字符且符合邮箱格式）
-        "status": detail["status"],  # 部门状态：'0' 正常，'1' 停用
-    }
-    payload.update(overrides)
-    return payload
+    return _build_dept_payload(
+        dept_name=detail["deptName"],  # 保留原部门名称
+        parent_id=detail["parentId"],  # 保留原上级部门 ID
+        order_num=detail["orderNum"],  # 保留原显示顺序
+        status=detail["status"],  # 保留原部门状态
+        dept_id=detail["deptId"],  # 保留原部门主键 ID
+        overrides=overrides,  # 通过字典安全覆盖目标字段（不与形参 status 等撞名）
+        leader=detail.get("leader"),  # 保留原负责人姓名
+        phone=detail.get("phone"),  # 保留原联系电话
+        email=detail.get("email"),  # 保留原电子邮箱
+    )
 
 
 # =====================================================================
@@ -116,18 +164,7 @@ def test_dept_list_admin(admin_client):
     """
     resp = admin_client.get(DEPT_LIST_PATH)
     body = assert_ok(resp, "TC-DEPT-001")
-
-    rows = body.get("data") or []
-    # 提取全部返回部门的主键 ID 集合，与基线全集精确比对
-    actual_ids = {item["deptId"] for item in rows}
-    assert len(rows) == len(BASELINE_ALL_IDS), (
-        f"TC-DEPT-001 期望返回 {len(BASELINE_ALL_IDS)} 条基线部门，"
-        f"实际 {len(rows)} 条：{sorted(actual_ids)}"
-    )
-    assert actual_ids == BASELINE_ALL_IDS, (
-        f"TC-DEPT-001 部门 ID 集合不符，期望 {sorted(BASELINE_ALL_IDS)}，"
-        f"实际 {sorted(actual_ids)}"
-    )
+    assert_list_ids(body, BASELINE_ALL_IDS, "TC-DEPT-001", scene="管理员全量基线")
 
 
 def test_dept_list_ry_data_scope(ry_client):
@@ -138,17 +175,7 @@ def test_dept_list_ry_data_scope(ry_client):
     """
     resp = ry_client.get(DEPT_LIST_PATH)
     body = assert_ok(resp, "TC-DEPT-002")
-
-    rows = body.get("data") or []
-    actual_ids = {item["deptId"] for item in rows}
-    assert len(rows) == len(RY_SCOPE_IDS), (
-        f"TC-DEPT-002 ry 期望返回 {len(RY_SCOPE_IDS)} 条权限内部门，"
-        f"实际 {len(rows)} 条：{sorted(actual_ids)}"
-    )
-    assert actual_ids == RY_SCOPE_IDS, (
-        f"TC-DEPT-002 ry 数据权限越界或缺失，期望 {sorted(RY_SCOPE_IDS)}，"
-        f"实际 {sorted(actual_ids)}"
-    )
+    assert_list_ids(body, RY_SCOPE_IDS, "TC-DEPT-002", scene="ry 数据权限")
 
 
 # 参数化测试认证拦截：
@@ -160,8 +187,7 @@ def test_dept_list_ry_data_scope(ry_client):
     [
         ("TC-DEPT-003", None),  # 不传 Authorization 头，测未登录拦截
         ("TC-DEPT-057", {"Authorization": "Bearer abc123"}),  # 传错误 Token 拦截
-    ],
-    ids=["TC-DEPT-003", "TC-DEPT-057"],
+    ]
 )
 def test_dept_list_auth_rejected(case_id, headers):
     """TC-DEPT-003 / TC-DEPT-057：未携带或携带错误 Token 访问部门列表应返回 401。
@@ -190,16 +216,14 @@ def test_dept_list_filter_by_name(admin_client):
         params={"deptName": "部门"},  # 部门名称模糊查询关键字
     )
     body = assert_ok(resp, "TC-DEPT-058")
-
-    rows = body.get("data") or []
-    actual_ids = {item["deptId"] for item in rows}
-    assert rows, "TC-DEPT-058 按「部门」模糊查询结果不应为空"
+    rows = assert_list_ids(
+        body,
+        DEPT_NAME_CONTAINS_KEYWORD_IDS,
+        "TC-DEPT-058",
+        scene="名称模糊过滤",
+    )
     assert all("部门" in item.get("deptName", "") for item in rows), (
         f"TC-DEPT-058 返回结果存在不含「部门」的记录：{rows}"
-    )
-    assert actual_ids == DEPT_NAME_CONTAINS_KEYWORD_IDS, (
-        f"TC-DEPT-058 模糊匹配 ID 不符，"
-        f"期望 {sorted(DEPT_NAME_CONTAINS_KEYWORD_IDS)}，实际 {sorted(actual_ids)}"
     )
 
 
@@ -214,15 +238,14 @@ def test_dept_list_filter_by_parent(admin_client):
         params={"parentId": 101},  # 指定过滤父部门 ID 为 101（深圳总公司）
     )
     body = assert_ok(resp, "TC-DEPT-059")
-
-    rows = body.get("data") or []
-    actual_ids = {item["deptId"] for item in rows}
+    rows = assert_list_ids(
+        body,
+        DEPT_101_CHILD_IDS,
+        "TC-DEPT-059",
+        scene="按父部门过滤",
+    )
     assert all(item.get("parentId") == 101 for item in rows), (
         f"TC-DEPT-059 存在 parentId 非 101 的记录：{rows}"
-    )
-    assert actual_ids == DEPT_101_CHILD_IDS, (
-        f"TC-DEPT-059 直接子部门不符，期望 {sorted(DEPT_101_CHILD_IDS)}，"
-        f"实际 {sorted(actual_ids)}"
     )
 
 
@@ -234,9 +257,7 @@ def test_dept_list_filter_by_status_disabled(admin_client):
     """
     # 先查 108 原始信息并确认初始状态为正常（'0'）
     orig_108 = _get_dept_detail(admin_client, 108, "TC-DEPT-060")
-    assert orig_108.get("status") == "0", (
-        f"TC-DEPT-060 前置状态异常：108 当前 status={orig_108.get('status')}"
-    )
+    assert_fields_equal(orig_108, {"status": "0"}, "TC-DEPT-060", scene="前置基线")
     # 分别构造停用（status='1'）与还原（status='0'）两份完整修改请求体
     disable_payload = _build_put_payload_from_detail(orig_108, status="1")
     restore_payload = _build_put_payload_from_detail(orig_108, status="0")
@@ -252,10 +273,11 @@ def test_dept_list_filter_by_status_disabled(admin_client):
             params={"status": "1"},  # 部门状态过滤条件：1 表示停用
         )
         list_body = assert_ok(list_resp, "TC-DEPT-060")
-        rows = list_body.get("data") or []
-        actual_ids = {item["deptId"] for item in rows}
-        assert actual_ids == {108}, (
-            f"TC-DEPT-060 停用部门过滤结果期望仅含 {{108}}，实际 {sorted(actual_ids)}"
+        rows = assert_list_ids(
+            list_body,
+            {108},
+            "TC-DEPT-060",
+            scene="停用状态过滤",
         )
         assert all(item.get("status") == "1" for item in rows), (
             f"TC-DEPT-060 返回了非停用状态部门：{rows}"
@@ -265,8 +287,10 @@ def test_dept_list_filter_by_status_disabled(admin_client):
         restore_resp = admin_client.put(DEPT_BASE_PATH, json=restore_payload)
         assert_ok(restore_resp, "TC-DEPT-060-还原")
         restored_108 = _get_dept_detail(admin_client, 108, "TC-DEPT-060-还原")
-        assert restored_108.get("status") == "0", (
-            f"TC-DEPT-060 还原后 108.status 仍非 0：{restored_108.get('status')}"
+        assert_fields_equal(
+            restored_108,
+            {"status": "0"},
+            "TC-DEPT-060-还原",
         )
 
 
@@ -284,19 +308,17 @@ def test_dept_list_filter_by_parent_and_name(admin_client):
         },
     )
     body = assert_ok(resp, "TC-DEPT-061")
-
-    rows = body.get("data") or []
-    actual_ids = {item["deptId"] for item in rows}
-    assert rows, "TC-DEPT-061 组合查询结果不应为空"
+    rows = assert_list_ids(
+        body,
+        DEPT_101_CHILD_IDS,
+        "TC-DEPT-061",
+        scene="双条件组合过滤",
+    )
     assert all(item.get("parentId") == 101 for item in rows), (
         f"TC-DEPT-061 存在 parentId 非 101 的记录：{rows}"
     )
     assert all("部门" in item.get("deptName", "") for item in rows), (
         f"TC-DEPT-061 存在 deptName 不含「部门」的记录：{rows}"
-    )
-    assert actual_ids == DEPT_101_CHILD_IDS, (
-        f"TC-DEPT-061 组合查询 ID 不符，期望 {sorted(DEPT_101_CHILD_IDS)}，"
-        f"实际 {sorted(actual_ids)}"
     )
 
 
@@ -313,24 +335,17 @@ def test_dept_detail_success(admin_client):
         admin_client: conftest.py 注入的超级管理员 ApiClient 夹具。
     """
     detail = _get_dept_detail(admin_client, 105, "TC-DEPT-004")
-
-    assert detail.get("deptId") == 105, (
-        f"TC-DEPT-004 期望 deptId=105，实际 {detail.get('deptId')}"
-    )
-    assert detail.get("deptName") == "测试部门", (
-        f"TC-DEPT-004 期望 deptName=测试部门，实际 {detail.get('deptName')}"
-    )
-    assert detail.get("parentId") == 101, (
-        f"TC-DEPT-004 期望 parentId=101，实际 {detail.get('parentId')}"
-    )
-    assert detail.get("ancestors") == "0,100,101", (
-        f"TC-DEPT-004 期望 ancestors=0,100,101，实际 {detail.get('ancestors')}"
-    )
-    assert detail.get("parentName") == "深圳总公司", (
-        f"TC-DEPT-004 期望 parentName=深圳总公司，实际 {detail.get('parentName')}"
-    )
-    assert detail.get("orderNum") == 3, (
-        f"TC-DEPT-004 期望 orderNum=3，实际 {detail.get('orderNum')}"
+    assert_fields_equal(
+        detail,
+        {
+            "deptId": 105,  # 部门主键 ID
+            "deptName": "测试部门",  # 部门名称
+            "parentId": 101,  # 上级部门 ID
+            "ancestors": "0,100,101",  # 祖级列表路径
+            "parentName": "深圳总公司",  # 上级部门名称
+            "orderNum": 3,  # 显示排序号
+        },
+        "TC-DEPT-004",
     )
 
 
@@ -390,15 +405,14 @@ def test_dept_add_success_and_ancestors(admin_client, dept_cleaner):
     dept_name = f"自动化测试_007_{_unique_suffix()}"
     # 发送新增请求前预登记名称，防中途失败漏清理
     dept_cleaner.track(dept_name, parent_id=101)
-    payload = {
-        "parentId": 101,  # 上级部门 ID（深圳总公司）
-        "deptName": dept_name,  # 唯一部门名称
-        "orderNum": 9,  # 显示排序号
-        "leader": "测试",  # 负责人
-        "phone": "13800138000",  # 11 位联系电话
-        "email": "auto@test.com",  # 合法格式邮箱
-        "status": "0",  # 状态：0 正常
-    }
+    payload = _build_dept_payload(
+        dept_name=dept_name,  # 唯一部门名称
+        parent_id=101,  # 上级部门 ID（深圳总公司）
+        order_num=9,  # 显示排序号
+        leader="测试",  # 负责人
+        phone="13800138000",  # 11 位联系电话
+        email="auto@test.com",  # 合法格式邮箱
+    )
 
     resp = admin_client.post(DEPT_BASE_PATH, json=payload)
     assert_ok(resp, "TC-DEPT-007")
@@ -409,21 +423,21 @@ def test_dept_add_success_and_ancestors(admin_client, dept_cleaner):
         f"TC-DEPT-007 新增后在列表反查不到部门 '{dept_name}'"
     )
     detail = _get_dept_detail(admin_client, dept_id, "TC-DEPT-007")
-    assert detail.get("parentId") == 101, (
-        f"TC-DEPT-007 parentId 不符：{detail.get('parentId')}"
-    )
-    assert detail.get("ancestors") == "0,100,101", (
-        f"TC-DEPT-007 ancestors 期望 0,100,101，实际 {detail.get('ancestors')}"
-    )
-    assert detail.get("status") == "0", (
-        f"TC-DEPT-007 status 期望 0，实际 {detail.get('status')}"
+    assert_fields_equal(
+        detail,
+        {
+            "parentId": 101,  # 上级部门一致
+            "ancestors": "0,100,101",  # 祖级路径由后端自动拼接
+            "status": "0",  # 初始状态为正常
+        },
+        "TC-DEPT-007",
     )
 
     # 显式验证删除流程并确认列表接口不再返回已逻辑删除的部门
     del_resp = admin_client.delete(f"{DEPT_BASE_PATH}/{dept_id}")
     assert_ok(del_resp, "TC-DEPT-007-清理")
-    # 已自行删除成功，移出清理队列避免重复删
-    dept_cleaner.untrack(dept_id)
+    # 已自行删除成功，按 ID 与名称移出清理队列避免重复删
+    dept_cleaner.untrack(dept_id=dept_id, dept_name=dept_name)
     assert dept_cleaner.find_id(dept_name, parent_id=101) is None, (
         f"TC-DEPT-007 删除后列表仍可查到已删部门 {dept_id}"
     )
@@ -478,14 +492,12 @@ def test_dept_add_boundary_allowed(
         fixed_dept_name: 测部门名称边界时传入的固定 30 字名称，其余场景传 None 自动生成唯一名。
     """
     dept_name = fixed_dept_name or f"边界测试_{case_id[-3:]}_{_unique_suffix()}"
-    payload = {
-        "parentId": 101,  # 上级部门 ID
-        "deptName": dept_name,  # 部门名称
-        "orderNum": 9,  # 默认显示顺序（测 023 时会被 field_value=0 覆盖）
-        "status": "0",  # 状态：正常
-    }
-    # 将当前待测字段写入边界值，验证落库无截断
-    payload[field_name] = field_value
+    payload = _build_dept_payload(
+        dept_name=dept_name,  # 部门名称
+        parent_id=101,  # 上级部门 ID
+        order_num=9,  # 默认显示顺序（测 023 时会被 field_value=0 覆盖）
+        overrides={field_name: field_value},  # 安全覆盖本次待测字段的合法边界值
+    )
     dept_cleaner.track(dept_name, parent_id=101)
 
     resp = admin_client.post(DEPT_BASE_PATH, json=payload)
@@ -496,9 +508,11 @@ def test_dept_add_boundary_allowed(
         f"{case_id} 新增成功后列表反查不到 '{dept_name}'"
     )
     detail = _get_dept_detail(admin_client, dept_id, case_id)
-    assert detail.get(field_name) == field_value, (
-        f"{case_id} 字段 {field_name} 落库值被截断或篡改，期望 {field_value!r}，"
-        f"实际 {detail.get(field_name)!r}"
+    assert_fields_equal(
+        detail,
+        {field_name: field_value},
+        case_id,
+        scene="合法边界落库防截断",
     )
 
 
@@ -564,16 +578,13 @@ def test_dept_add_validation_rejected(
         omit_order_num: 布尔值，为 True 时不传 orderNum 以测 @NotNull 拦截。
         expect_msg: 期望响应 msg 中必须包含的中文提示片段。
     """
-    payload = {
-        "parentId": 101,  # 上级部门 ID
-        "deptName": f"异常校验_{case_id[-3:]}_{_unique_suffix()}",  # 默认合法唯一名
-        "status": "0",  # 状态：正常
-    }
-    if not omit_order_num:
-        # 非缺参用例默认补齐必填显示顺序
-        payload["orderNum"] = 1
-    # 注入待测非法字段值，覆盖默认合法值
-    payload.update(override_payload)
+    payload = _build_dept_payload(
+        dept_name=f"异常校验_{case_id[-3:]}_{_unique_suffix()}",  # 默认合法唯一名
+        parent_id=101,  # 上级部门 ID
+        order_num=1,  # 默认显示顺序
+        omit_fields=("orderNum",) if omit_order_num else (),  # 按需剔除 orderNum
+        overrides=override_payload,  # 安全覆盖注入待测非法字段
+    )
 
     # 非空部门名称提前纳入防污染追踪，避免后端意外放行落库产生脏数据
     if payload.get("deptName"):
@@ -589,12 +600,11 @@ def test_dept_add_duplicate_name_same_parent(admin_client):
     Args:
         admin_client: conftest.py 注入的超级管理员 ApiClient 夹具。
     """
-    payload = {
-        "parentId": 101,  # 101 下基线已存在 103「研发部门」
-        "deptName": "研发部门",  # 刻意传同名触发同级判重
-        "orderNum": 1,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name="研发部门",  # 刻意传与 103 同名触发同级判重
+        parent_id=101,  # 101 下基线已存在 103「研发部门」
+        order_num=1,  # 显示顺序
+    )
     resp = admin_client.post(DEPT_BASE_PATH, json=payload)
     assert_rejected(resp, "TC-DEPT-015", expect_msg="部门名称已存在")
 
@@ -624,12 +634,11 @@ def test_dept_add_duplicate_name_different_parent(admin_client, dept_cleaner):
         dept_cleaner: conftest.py 注入的 DeptCleaner 清理器夹具（测后自动删除）。
     """
     dept_cleaner.track("研发部门", parent_id=102)
-    payload = {
-        "parentId": 102,  # 换到长沙分公司（102）下，验证判重范围仅限同级
-        "deptName": "研发部门",  # 与 101 下的 103 同名但不同父级
-        "orderNum": 1,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name="研发部门",  # 与 101 下的 103 同名但不同父级
+        parent_id=102,  # 换到长沙分公司（102）下，验证判重范围仅限同级
+        order_num=1,  # 显示顺序
+    )
     resp = admin_client.post(DEPT_BASE_PATH, json=payload)
     assert_ok(resp, "TC-DEPT-016")
 
@@ -653,12 +662,11 @@ def test_dept_add_negative_order_num_rejected(admin_client, dept_cleaner):
     """
     dept_name = f"排序负数_024_{_unique_suffix()}"
     dept_cleaner.track(dept_name, parent_id=101)
-    payload = {
-        "parentId": 101,  # 上级部门 ID
-        "deptName": dept_name,  # 唯一部门名称
-        "orderNum": -1,  # 负数排序号（非法下越界值）
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name=dept_name,  # 唯一部门名称
+        parent_id=101,  # 上级部门 ID
+        order_num=-1,  # 负数排序号（非法下越界值）
+    )
 
     resp = admin_client.post(DEPT_BASE_PATH, json=payload)
     assert_rejected(
@@ -689,20 +697,17 @@ def test_dept_update_name_success(admin_client, dept_cleaner):
     # 改名后名称变更，同步登记新名称与 ID 双重兜底
     dept_cleaner.track(new_name, parent_id=101, dept_id=dept_id)
 
-    payload = {
-        "deptId": dept_id,  # 待修改部门主键 ID
-        "deptName": new_name,  # 修改后的新部门名
-        "parentId": 101,  # 保持上级部门 101 不变
-        "orderNum": 1,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name=new_name,  # 修改后的新部门名
+        parent_id=101,  # 保持上级部门 101 不变
+        order_num=1,  # 显示顺序
+        dept_id=dept_id,  # 待修改部门主键 ID
+    )
     resp = admin_client.put(DEPT_BASE_PATH, json=payload)
     assert_ok(resp, "TC-DEPT-026")
 
     detail = _get_dept_detail(admin_client, dept_id, "TC-DEPT-026")
-    assert detail.get("deptName") == new_name, (
-        f"TC-DEPT-026 改名未生效，期望 {new_name}，实际 {detail.get('deptName')}"
-    )
+    assert_fields_equal(detail, {"deptName": new_name}, "TC-DEPT-026")
 
 
 def test_dept_update_duplicate_name_rejected(admin_client, dept_cleaner):
@@ -715,19 +720,21 @@ def test_dept_update_duplicate_name_rejected(admin_client, dept_cleaner):
     orig_name = f"A_027_{_unique_suffix()}"
     dept_id = dept_cleaner.create(orig_name, parent_id=101, order_num=9)
 
-    payload = {
-        "deptId": dept_id,  # 待修改部门主键 ID
-        "deptName": "研发部门",  # 与同级 103 撞名
-        "parentId": 101,  # 上级部门 ID
-        "orderNum": 9,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name="研发部门",  # 与同级 103 撞名
+        parent_id=101,  # 上级部门 ID
+        order_num=9,  # 显示顺序
+        dept_id=dept_id,  # 待修改部门主键 ID
+    )
     resp = admin_client.put(DEPT_BASE_PATH, json=payload)
     assert_rejected(resp, "TC-DEPT-027", expect_msg="部门名称已存在")
 
     detail = _get_dept_detail(admin_client, dept_id, "TC-DEPT-027")
-    assert detail.get("deptName") == orig_name, (
-        f"TC-DEPT-027 失败后原名称不应被修改，实际 {detail.get('deptName')}"
+    assert_fields_equal(
+        detail,
+        {"deptName": orig_name},
+        "TC-DEPT-027",
+        scene="失败防篡改",
     )
 
 
@@ -741,23 +748,24 @@ def test_dept_update_keep_own_name_success(admin_client, dept_cleaner):
     orig_name = f"A_028_{_unique_suffix()}"
     dept_id = dept_cleaner.create(orig_name, parent_id=101, order_num=9)
 
-    payload = {
-        "deptId": dept_id,  # 待修改部门主键 ID
-        "deptName": orig_name,  # 保持自身原名称不变
-        "leader": "新负责人",  # 仅修改负责人字段
-        "parentId": 101,  # 上级部门 ID
-        "orderNum": 9,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name=orig_name,  # 保持自身原名称不变
+        parent_id=101,  # 上级部门 ID
+        order_num=9,  # 显示顺序
+        dept_id=dept_id,  # 待修改部门主键 ID
+        leader="新负责人",  # 仅修改负责人字段
+    )
     resp = admin_client.put(DEPT_BASE_PATH, json=payload)
     assert_ok(resp, "TC-DEPT-028")
 
     detail = _get_dept_detail(admin_client, dept_id, "TC-DEPT-028")
-    assert detail.get("deptName") == orig_name, (
-        f"TC-DEPT-028 部门名称不应变化，实际 {detail.get('deptName')}"
-    )
-    assert detail.get("leader") == "新负责人", (
-        f"TC-DEPT-028 负责人更新未生效，实际 {detail.get('leader')}"
+    assert_fields_equal(
+        detail,
+        {
+            "deptName": orig_name,  # 原部门名保持不变
+            "leader": "新负责人",  # 负责人字段已成功更新
+        },
+        "TC-DEPT-028",
     )
 
 
@@ -775,8 +783,11 @@ def test_dept_update_parent_to_self_rejected(admin_client):
     assert_rejected(resp, "TC-DEPT-030", expect_msg="上级部门不能是自己")
 
     after_104 = _get_dept_detail(admin_client, 104, "TC-DEPT-030")
-    assert after_104.get("parentId") == 101, (
-        f"TC-DEPT-030 104 的 parentId 不应变更，实际 {after_104.get('parentId')}"
+    assert_fields_equal(
+        after_104,
+        {"parentId": 101},
+        "TC-DEPT-030",
+        scene="失败防篡改",
     )
 
 
@@ -788,21 +799,17 @@ def test_dept_update_missing_dept_id(admin_client):
     Args:
         admin_client: conftest.py 注入的超级管理员 ApiClient 夹具。
     """
-    payload = {
-        "deptName": "无id修改",  # 部门名称（刻意不传 deptId 主键）
-        "parentId": 101,  # 上级部门 ID
-        "orderNum": 1,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
-    resp = admin_client.put(DEPT_BASE_PATH, json=payload)
-    body = assert_rejected(resp, "TC-DEPT-033")
-    msg = str(body.get("msg") or "")
-
-    assert msg != "操作失败", (
-        f"TC-DEPT-033 缺陷：修改缺 deptId 仅返回笼统提示 '{msg}'，未指出缺少部门ID"
+    payload = _build_dept_payload(
+        dept_name="无id修改",  # 刻意不传 dept_id 主键
+        parent_id=101,  # 上级部门 ID
+        order_num=1,  # 显示顺序
     )
-    assert "部门ID" in msg or "deptId" in msg, (
-        f"TC-DEPT-033 缺陷：提示信息未明确指出缺少部门ID，实际 msg='{msg}'"
+    resp = admin_client.put(DEPT_BASE_PATH, json=payload)
+    assert_rejected(
+        resp,
+        "TC-DEPT-033",
+        expect_msg=("部门ID", "deptId"),
+        forbid_msg="操作失败",
     )
 
 
@@ -851,31 +858,29 @@ def test_dept_update_validation_rejected(
         email="valid@test.com",
     )
 
-    payload = {
-        "deptId": dept_id,  # 待修改部门主键 ID
-        "parentId": 101,  # 上级部门 ID
-        "deptName": orig_name,  # 原部门名（若 override_payload 含 deptName 则会被覆盖）
-        "status": "0",  # 状态：正常
-    }
-    if not omit_order_num:
-        # 非缺参用例默认补齐必填显示顺序
-        payload["orderNum"] = 9
-    # 注入待测非法字段值，覆盖默认合法值
-    payload.update(override_payload)
+    payload = _build_dept_payload(
+        dept_name=orig_name,  # 原部门名（若 override_payload 含 deptName 则覆盖）
+        parent_id=101,  # 上级部门 ID
+        order_num=9,  # 原显示顺序
+        dept_id=dept_id,  # 待修改部门主键 ID
+        omit_fields=("orderNum",) if omit_order_num else (),  # 按需剔除 orderNum
+        overrides=override_payload,  # 安全覆盖注入待测非法字段
+    )
 
     resp = admin_client.put(DEPT_BASE_PATH, json=payload)
     assert_rejected(resp, case_id, expect_msg=expect_msg)
 
     # 反查确认校验失败后，数据库中原字段毫发无损
     after = _get_dept_detail(admin_client, dept_id, case_id)
-    assert after.get("deptName") == orig_name, (
-        f"{case_id} 校验失败后原 deptName 被篡改：{after.get('deptName')}"
-    )
-    assert after.get("orderNum") == 9, (
-        f"{case_id} 校验失败后原 orderNum 被篡改：{after.get('orderNum')}"
-    )
-    assert after.get("email") == "valid@test.com", (
-        f"{case_id} 校验失败后原 email 被篡改：{after.get('email')}"
+    assert_fields_equal(
+        after,
+        {
+            "deptName": orig_name,  # 原部门名未变
+            "orderNum": 9,  # 原排序号未变
+            "email": "valid@test.com",  # 原邮箱未变
+        },
+        case_id,
+        scene="校验失败防篡改",
     )
 
 
@@ -913,8 +918,11 @@ def test_dept_delete_blocked_by_relations(
     assert_rejected(resp, case_id, expect_msg=expect_msg)
 
     still_exists = _get_dept_detail(admin_client, dept_id, case_id)
-    assert still_exists.get("deptId") == dept_id, (
-        f"{case_id} 部门 {dept_id} 应保持有效状态"
+    assert_fields_equal(
+        still_exists,
+        {"deptId": dept_id},
+        case_id,
+        scene="受保护节点存活",
     )
 
 
@@ -927,14 +935,11 @@ def test_dept_delete_not_found(admin_client):
         admin_client: conftest.py 注入的超级管理员 ApiClient 夹具。
     """
     resp = admin_client.delete(f"{DEPT_BASE_PATH}/99999")
-    body = assert_rejected(resp, "TC-DEPT-046")
-    msg = str(body.get("msg") or "")
-
-    assert msg != "操作失败", (
-        f"TC-DEPT-046 缺陷：删除不存在部门仅返回笼统提示 '{msg}'，未提示部门不存在"
-    )
-    assert "不存在" in msg, (
-        f"TC-DEPT-046 缺陷：提示信息未明确指出部门不存在，实际 msg='{msg}'"
+    assert_rejected(
+        resp,
+        "TC-DEPT-046",
+        expect_msg="不存在",
+        forbid_msg="操作失败",
     )
 
 
@@ -983,12 +988,11 @@ def test_dept_exclude_valid(
     client = admin_client if role == "admin" else ry_client
     resp = client.get(f"{DEPT_EXCLUDE_PATH}/{exclude_id}")
     body = assert_ok(resp, case_id)
-
-    rows = body.get("data") or []
-    actual_ids = {item["deptId"] for item in rows}
-    assert actual_ids == expected_ids, (
-        f"{case_id} 排除 {exclude_id}（{role}）结果不符，"
-        f"期望 {sorted(expected_ids)}，实际 {sorted(actual_ids)}"
+    assert_list_ids(
+        body,
+        expected_ids,
+        case_id,
+        scene=f"排除 {exclude_id}（{role}）",
     )
 
 
@@ -1044,23 +1048,24 @@ def test_dept_ry_update_out_of_scope_rejected(admin_client, ry_client):
     """
     orig_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-055")
     restore_payload = _build_put_payload_from_detail(orig_106)
-    attack_payload = {
-        "deptId": 106,  # 106（财务部门）不在 ry 的数据权限范围（100/101/105）内
-        "deptName": "越权修改",  # 尝试篡改的部门名称
-        "parentId": 102,  # 尝试篡改的上级部门
-        "orderNum": 1,  # 尝试篡改的显示顺序
-        "status": "0",  # 状态：正常
-    }
+    attack_payload = _build_dept_payload(
+        dept_name="越权修改",  # 尝试篡改的部门名称
+        parent_id=102,  # 尝试篡改的上级部门
+        order_num=1,  # 尝试篡改的显示顺序
+        dept_id=106,  # 106（财务部门）不在 ry 的数据权限范围（100/101/105）内
+    )
 
     try:
         resp = ry_client.put(DEPT_BASE_PATH, json=attack_payload)
         after_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-055")
-
-        assert after_106.get("deptName") == orig_106.get("deptName"), (
-            f"TC-DEPT-055 106 名称被越权篡改：{after_106.get('deptName')}"
-        )
-        assert after_106.get("parentId") == orig_106.get("parentId"), (
-            f"TC-DEPT-055 106 父级被越权篡改：{after_106.get('parentId')}"
+        assert_fields_equal(
+            after_106,
+            {
+                "deptName": orig_106.get("deptName"),  # 原名称防越权篡改
+                "parentId": orig_106.get("parentId"),  # 原父级防越权篡改
+            },
+            "TC-DEPT-055",
+            scene="越权防篡改",
         )
         assert_forbidden(resp, "TC-DEPT-055")
     finally:
@@ -1087,12 +1092,11 @@ def test_dept_ry_add_under_out_of_scope_parent_rejected(ry_client, dept_cleaner)
     dept_name = f"越权新增_056_{_unique_suffix()}"
     # 关键防污染：发送越权请求前先登记，确保返回 200 落库后 teardown 必删
     dept_cleaner.track(dept_name, parent_id=106)
-    payload = {
-        "parentId": 106,  # 权限外父部门 ID（106 不在 ry 数据权限内）
-        "deptName": dept_name,  # 尝试越权新增的部门名
-        "orderNum": 1,  # 显示顺序
-        "status": "0",  # 状态：正常
-    }
+    payload = _build_dept_payload(
+        dept_name=dept_name,  # 尝试越权新增的部门名
+        parent_id=106,  # 权限外父部门 ID（106 不在 ry 数据权限内）
+        order_num=1,  # 显示顺序
+    )
 
     resp = ry_client.post(DEPT_BASE_PATH, json=payload)
     assert_forbidden(resp, "TC-DEPT-056")
@@ -1112,9 +1116,7 @@ def test_dept_ry_delete_out_of_scope_rejected(admin_client, ry_client):
     """
     resp = ry_client.delete(f"{DEPT_BASE_PATH}/106")
     still_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-067")
-    assert still_106.get("deptId") == 106, (
-        "TC-DEPT-067 106 不应被越权删除"
-    )
+    assert_fields_equal(still_106, {"deptId": 106}, "TC-DEPT-067", scene="越权防误删")
     assert_forbidden(resp, "TC-DEPT-067")
 
 
@@ -1130,9 +1132,7 @@ def test_dept_ry_update_sort_out_of_scope_rejected(admin_client, ry_client):
     """
     orig_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-039")
     orig_order = orig_106.get("orderNum")
-    assert orig_order == 4, (
-        f"TC-DEPT-039 基线异常：106 原 orderNum 应为 4，实际 {orig_order}"
-    )
+    assert_fields_equal(orig_106, {"orderNum": 4}, "TC-DEPT-039", scene="前置基线")
 
     try:
         # 使用普通角色 ry 提交 JSON body 尝试篡改 106 的排序号为 88
@@ -1145,10 +1145,11 @@ def test_dept_ry_update_sort_out_of_scope_rejected(admin_client, ry_client):
         )
         assert_forbidden(resp, "TC-DEPT-039")
         after_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-039")
-        after_order = after_106.get("orderNum")
-        assert after_order == orig_order, (
-            f"TC-DEPT-039 106 排序号不应被修改，期望 {orig_order}，"
-            f"实际 {after_order}"
+        assert_fields_equal(
+            after_106,
+            {"orderNum": orig_order},
+            "TC-DEPT-039",
+            scene="越权排序防篡改",
         )
     finally:
         # 无论越权断言通过还是失败，均强制调用管理员接口将 106 排序还原为原值 4
@@ -1161,7 +1162,8 @@ def test_dept_ry_update_sort_out_of_scope_rejected(admin_client, ry_client):
         )
         assert_ok(restore_resp, "TC-DEPT-039-还原")
         restored_106 = _get_dept_detail(admin_client, 106, "TC-DEPT-039-还原")
-        assert restored_106.get("orderNum") == orig_order, (
-            f"TC-DEPT-039 还原后 106.orderNum 仍非 {orig_order}："
-            f"{restored_106.get('orderNum')}"
+        assert_fields_equal(
+            restored_106,
+            {"orderNum": orig_order},
+            "TC-DEPT-039-还原",
         )

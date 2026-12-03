@@ -1,7 +1,7 @@
 """若依后端通用 HTTP 接口客户端模块。
 
-封装登录鉴权与 GET/POST/PUT/DELETE 四种常用请求方法，统一处理 Bearer Token
-请求头与网络超时参数，使测试用例聚焦业务断言而无需重复拼接 URL 与请求头。
+封装登录鉴权与 GET/POST/PUT/DELETE 四种常用请求方法，底层通过独立 Session 复用
+TCP 连接并经由统一内部方法 `_request` 注入 Bearer Token 与超时参数，消除重复请求模板。
 """
 
 import requests
@@ -16,6 +16,7 @@ class ApiClient:
         base_url: 被测服务根地址（如 http://localhost:8080）。
         timeout: 单次 HTTP 请求超时时间（单位：秒）。
         token: 登录成功后获取的 JWT 令牌字符串；尚未登录时为 None。
+        _session: 当前客户端独占的 requests.Session，用于连接复用且与他角色完全隔离。
     """
 
     def __init__(self, base_url=BASE_URL, timeout=REQUEST_TIMEOUT):
@@ -31,6 +32,8 @@ class ApiClient:
         self.timeout = timeout
         # 初始化令牌为空，待调用 login() 成功后写入
         self.token = None
+        # 每个客户端实例独占一个 Session，既复用连接又确保 admin 与 ry 互不串态
+        self._session = requests.Session()
 
     def login(self, username=USERNAME, password=PASSWORD):
         """调用若依登录接口并将返回的 JWT Token 缓存到实例属性中。
@@ -51,7 +54,7 @@ class ApiClient:
             "password": password,  # 登录明文密码
         }
         # 向 /login 发送 POST 请求；json 参数自动序列化为 JSON 并设置 Content-Type
-        result = requests.post(
+        result = self._session.post(
             f"{self.base_url}/login",  # 拼接完整登录接口 URL
             json=body,  # 请求体 JSON 字典
             timeout=self.timeout,  # 超时秒数限制
@@ -84,6 +87,25 @@ class ApiClient:
         # 若依后端要求 Authorization 头必须带 "Bearer " 前缀加一个空格
         return {"Authorization": f"Bearer {self.token}"}
 
+    def _request(self, method, path, **kwargs):
+        """统一发送带鉴权头与超时控制的 HTTP 请求，消除各方法重复样板。
+
+        Args:
+            method: HTTP 请求方法字符串（如 'GET'、'POST'、'PUT'、'DELETE'）。
+            path: 接口相对路径（必须以 `/` 开头，例如 `/system/dept/list`）。
+            **kwargs: 透传给 requests.Session.request 的关键字参数（如 params、json）。
+
+        Returns:
+            requests.Response: 接口返回的 HTTP 响应对象。
+        """
+        return self._session.request(
+            method=method,  # HTTP 动词（GET / POST / PUT / DELETE）
+            url=f"{self.base_url}{path}",  # 拼接完整请求地址
+            headers=self._headers(),  # 自动注入 Bearer Token 鉴权头
+            timeout=self.timeout,  # 统一超时秒数限制
+            **kwargs,  # 透传 params / json 等请求参数
+        )
+
     def get(self, path, params=None):
         """发送 GET 查询请求，自动携带鉴权 Token 与超时设置。
 
@@ -94,12 +116,7 @@ class ApiClient:
         Returns:
             requests.Response: 接口返回的 HTTP 响应对象。
         """
-        return requests.get(
-            f"{self.base_url}{path}",  # 拼接完整请求地址
-            headers=self._headers(),  # 自动注入 Bearer Token 鉴权头
-            params=params,  # 自动编码为 ?key=value 查询字符串
-            timeout=self.timeout,  # 超时秒数限制
-        )
+        return self._request("GET", path, params=params)
 
     def post(self, path, json=None):
         """发送 POST 新增/提交请求，自动携带鉴权 Token 与超时设置。
@@ -111,12 +128,7 @@ class ApiClient:
         Returns:
             requests.Response: 接口返回的 HTTP 响应对象。
         """
-        return requests.post(
-            f"{self.base_url}{path}",  # 拼接完整请求地址
-            json=json,  # 请求体 JSON 字典
-            headers=self._headers(),  # 自动注入 Bearer Token 鉴权头
-            timeout=self.timeout,  # 超时秒数限制
-        )
+        return self._request("POST", path, json=json)
 
     def put(self, path, json=None):
         """发送 PUT 修改请求，自动携带鉴权 Token 与超时设置。
@@ -128,12 +140,7 @@ class ApiClient:
         Returns:
             requests.Response: 接口返回的 HTTP 响应对象。
         """
-        return requests.put(
-            f"{self.base_url}{path}",  # 拼接完整请求地址
-            json=json,  # 请求体 JSON 字典
-            headers=self._headers(),  # 自动注入 Bearer Token 鉴权头
-            timeout=self.timeout,  # 超时秒数限制
-        )
+        return self._request("PUT", path, json=json)
 
     def delete(self, path, json=None):
         """发送 DELETE 删除请求，自动携带鉴权 Token 与超时设置。
@@ -145,9 +152,4 @@ class ApiClient:
         Returns:
             requests.Response: 接口返回的 HTTP 响应对象。
         """
-        return requests.delete(
-            f"{self.base_url}{path}",  # 拼接完整请求地址
-            json=json,  # 可选请求体 JSON 字典
-            headers=self._headers(),  # 自动注入 Bearer Token 鉴权头
-            timeout=self.timeout,  # 超时秒数限制
-        )
+        return self._request("DELETE", path, json=json)
