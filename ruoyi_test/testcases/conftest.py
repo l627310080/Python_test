@@ -7,9 +7,9 @@ pytest 会自动发现同目录及子目录下的 conftest.py，无需手工 imp
 
 import pytest
 
-from common.api_client import ApiClient
-from common.assertions import assert_ok
-from common.config import PASSWORD, RY_PASSWORD, RY_USERNAME, USERNAME
+from ruoyi_test.common.api_client import ApiClient
+from ruoyi_test.common.assertions import assert_ok
+from ruoyi_test.common.config import PASSWORD, RY_PASSWORD, RY_USERNAME, USERNAME
 
 # 数据库基线有效部门 ID 不可变集合（100-109 共 10 条），清理逻辑严禁误删基线
 BASELINE_DEPT_IDS = frozenset(range(100, 110))

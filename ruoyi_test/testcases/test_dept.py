@@ -18,7 +18,7 @@ from uuid import uuid4
 import pytest
 import requests
 
-from common.assertions import (
+from ruoyi_test.common.assertions import (
     assert_auth_failed,
     assert_fields_equal,
     assert_forbidden,
@@ -27,7 +27,7 @@ from common.assertions import (
     assert_rejected,
     parse_json_ok,
 )
-from common.config import BASE_URL, REQUEST_TIMEOUT
+from ruoyi_test.common.config import BASE_URL, REQUEST_TIMEOUT
 
 # -------------------- 部门接口路径常量 --------------------
 # 部门增删改查根接口（GET /{id} 查详情、POST 新增、PUT 修改、DELETE /{id} 删除）

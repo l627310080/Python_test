@@ -6,7 +6,7 @@ TCP 连接并经由统一内部方法 `_request` 注入 Bearer Token 与超时�
 
 import requests
 
-from common.config import BASE_URL, PASSWORD, REQUEST_TIMEOUT, USERNAME
+from ruoyi_test.common.config import BASE_URL, PASSWORD, REQUEST_TIMEOUT, USERNAME
 
 
 class ApiClient:
